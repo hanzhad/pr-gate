@@ -1227,6 +1227,71 @@ check "decide_pr_gate circuit breaker: 3 historical finding rounds with clean he
   "0|OK|1|gate passed" \
   "$(run_decide_pr_gate "$(mk_finding_rounds_pr 3 0)" "settled_green" "clean" 0)"
 
+# ═════════════════════════════════════════════════════════════════════════════
+# 7b. Per-reviewer decisive CHANGES_REQUESTED reduction & NEEDS_META precedence
+# ═════════════════════════════════════════════════════════════════════════════
+
+mk_reviews_pr() { # $1 = reviews JSON array
+  jq -cn --argjson revs "$1" '{
+    state:"OPEN",isDraft:false,mergeable:"MERGEABLE",headRefOid:"head123",
+    labels:[],files:[{path:"src/app.sh"}],reviews:$revs
+  }'
+}
+
+check "decide_pr_gate reviews: CHANGES_REQUESTED -> APPROVED (same reviewer) -> OK" \
+  "0|OK|1|gate passed" \
+  "$(run_decide_pr_gate "$(mk_reviews_pr '[{"author":{"login":"alice"},"state":"CHANGES_REQUESTED"},{"author":{"login":"alice"},"state":"APPROVED"}]')" "settled_green" "clean" 0)"
+
+check "decide_pr_gate reviews: CHANGES_REQUESTED -> DISMISSED (same reviewer) -> OK" \
+  "0|OK|1|gate passed" \
+  "$(run_decide_pr_gate "$(mk_reviews_pr '[{"author":{"login":"alice"},"state":"CHANGES_REQUESTED"},{"author":{"login":"alice"},"state":"DISMISSED"}]')" "settled_green" "clean" 0)"
+
+check "decide_pr_gate reviews: CHANGES_REQUESTED -> COMMENTED (same reviewer) -> FIX_FINDINGS" \
+  "3|FIX_FINDINGS|0|review findings open on current head" \
+  "$(run_decide_pr_gate "$(mk_reviews_pr '[{"author":{"login":"alice"},"state":"CHANGES_REQUESTED"},{"author":{"login":"alice"},"state":"COMMENTED"}]')" "settled_green" "clean" 0)"
+
+check "decide_pr_gate reviews: CHANGES_REQUESTED -> PENDING (same reviewer) -> FIX_FINDINGS" \
+  "3|FIX_FINDINGS|0|review findings open on current head" \
+  "$(run_decide_pr_gate "$(mk_reviews_pr '[{"author":{"login":"alice"},"state":"CHANGES_REQUESTED"},{"author":{"login":"alice"},"state":"PENDING"}]')" "settled_green" "clean" 0)"
+
+check "decide_pr_gate reviews: APPROVED -> COMMENTED (same reviewer) -> OK" \
+  "0|OK|1|gate passed" \
+  "$(run_decide_pr_gate "$(mk_reviews_pr '[{"author":{"login":"alice"},"state":"APPROVED"},{"author":{"login":"alice"},"state":"COMMENTED"}]')" "settled_green" "clean" 0)"
+
+check "decide_pr_gate reviews: APPROVED -> CHANGES_REQUESTED (same reviewer) -> FIX_FINDINGS" \
+  "3|FIX_FINDINGS|0|review findings open on current head" \
+  "$(run_decide_pr_gate "$(mk_reviews_pr '[{"author":{"login":"alice"},"state":"APPROVED"},{"author":{"login":"alice"},"state":"CHANGES_REQUESTED"}]')" "settled_green" "clean" 0)"
+
+check "decide_pr_gate reviews: Reviewer A CHANGES_REQUESTED + Reviewer B APPROVED -> FIX_FINDINGS" \
+  "3|FIX_FINDINGS|0|review findings open on current head" \
+  "$(run_decide_pr_gate "$(mk_reviews_pr '[{"author":{"login":"alice"},"state":"CHANGES_REQUESTED"},{"author":{"login":"bob"},"state":"APPROVED"}]')" "settled_green" "clean" 0)"
+
+check "decide_pr_gate reviews: Reviewer A CHANGES_REQUESTED + B APPROVED + A APPROVED -> OK" \
+  "0|OK|1|gate passed" \
+  "$(run_decide_pr_gate "$(mk_reviews_pr '[{"author":{"login":"alice"},"state":"CHANGES_REQUESTED"},{"author":{"login":"bob"},"state":"APPROVED"},{"author":{"login":"alice"},"state":"APPROVED"}]')" "settled_green" "clean" 0)"
+
+check "decide_pr_gate reviews: REST user.login CHANGES_REQUESTED -> APPROVED -> OK" \
+  "0|OK|1|gate passed" \
+  "$(run_decide_pr_gate "$(mk_reviews_pr '[{"user":{"login":"alice"},"state":"CHANGES_REQUESTED"},{"user":{"login":"alice"},"state":"APPROVED"}]')" "settled_green" "clean" 0)"
+
+check "decide_pr_gate reviews: mixed GraphQL author.login + REST user.login -> OK" \
+  "0|OK|1|gate passed" \
+  "$(run_decide_pr_gate "$(mk_reviews_pr '[{"author":{"login":"alice"},"state":"CHANGES_REQUESTED"},{"user":{"login":"alice"},"state":"APPROVED"}]')" "settled_green" "clean" 0)"
+
+check "decide_pr_gate reviews: anonymous CHANGES_REQUESTED + anonymous APPROVED do not collide -> FIX_FINDINGS" \
+  "3|FIX_FINDINGS|0|review findings open on current head" \
+  "$(run_decide_pr_gate "$(mk_reviews_pr '[{"state":"CHANGES_REQUESTED"},{"state":"APPROVED"}]')" "settled_green" "clean" 0)"
+
+pr_3rounds_cr="$(printf '%s' "$(mk_finding_rounds_pr 3 0)" | jq -c '.reviews += [{"author":{"login":"alice"},"state":"CHANGES_REQUESTED"}]')"
+check "decide_pr_gate reviews: finding_rounds >= 3 with active CHANGES_REQUESTED -> FIX_FINDINGS" \
+  "3|FIX_FINDINGS|0|review findings open on current head" \
+  "$(run_decide_pr_gate "$pr_3rounds_cr" "settled_green" "findings" 0)"
+
+pr_3rounds_resolved="$(printf '%s' "$(mk_finding_rounds_pr 3 0)" | jq -c '.reviews += [{"author":{"login":"alice"},"state":"CHANGES_REQUESTED"},{"author":{"login":"alice"},"state":"APPROVED"}]')"
+check "decide_pr_gate reviews: finding_rounds >= 3 with resolved CHANGES_REQUESTED -> NEEDS_META" \
+  "4|NEEDS_META|0|auto-review findings persisted across 3 commits; stop patching and escalate to meta" \
+  "$(run_decide_pr_gate "$pr_3rounds_resolved" "settled_green" "findings" 0)"
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 8. extract_hotfix_debt_issue & decide_pr_gate hotfix debt lock
@@ -1583,6 +1648,55 @@ reg_no="$( (
 ) )"
 check "detect_auto_review_installed: registered repo returns 1" "1" "$reg_yes"
 check "detect_auto_review_installed: unregistered repo returns 0" "0" "$reg_no"
+
+# 10.1b _fetch_reviews_cached HTTP 304 >= 100 review cache refresh
+mkdir -p "$tmp_cli/rev304_bin"
+cat >"$tmp_cli/rev304_bin/gh" <<'STUBGH_REV304'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_REV_LOG"
+case "$*" in
+  *"--paginate --slurp"*"pulls/42/reviews"*)
+    jq -cn '[range(1; 102) | {id: ., state: "COMMENTED", user: {login: "alice"}}]'
+    ;;
+  *"pulls/42/reviews?per_page=100"*)
+    printf 'HTTP/1.1 304 Not Modified\r\nETag: "etag-100"\r\n\r\n'
+    ;;
+  *)
+    printf '{}'
+    ;;
+esac
+STUBGH_REV304
+chmod +x "$tmp_cli/rev304_bin/gh"
+
+jq -cn '[range(1; 101) | {id: ., state: "COMMENTED", user: {login: "alice"}}]' >"$tmp_cli/rev100.body"
+printf '%s' '"etag-100"' >"$tmp_cli/rev100.etag"
+: >"$tmp_cli/rev100.log"
+rev100_rc=0
+(
+  export PATH="$tmp_cli/rev304_bin:$PATH"
+  export STUB_REV_LOG="$tmp_cli/rev100.log"
+  # shellcheck disable=SC1090
+  . "$GATE"
+  _fetch_reviews_cached "acme/webapp" "42" "$tmp_cli/rev100"
+) || rev100_rc=$?
+check_rc "_fetch_reviews_cached 304 with >=100 cached reviews exits 0" "0" "$rev100_rc"
+check "_fetch_reviews_cached 304 with >=100 cached reviews refreshes to 101" "101" "$(jq 'length' "$tmp_cli/rev100.body" 2>/dev/null || echo 0)"
+check "_fetch_reviews_cached 304 with >=100 cached reviews calls --paginate --slurp" "1" "$(grep -c -- '--paginate --slurp' "$tmp_cli/rev100.log" || true)"
+
+jq -cn '[range(1; 100) | {id: ., state: "COMMENTED", user: {login: "alice"}}]' >"$tmp_cli/rev99.body"
+printf '%s' '"etag-99"' >"$tmp_cli/rev99.etag"
+: >"$tmp_cli/rev99.log"
+rev99_rc=0
+(
+  export PATH="$tmp_cli/rev304_bin:$PATH"
+  export STUB_REV_LOG="$tmp_cli/rev99.log"
+  # shellcheck disable=SC1090
+  . "$GATE"
+  _fetch_reviews_cached "acme/webapp" "42" "$tmp_cli/rev99"
+) || rev99_rc=$?
+check_rc "_fetch_reviews_cached 304 with 99 cached reviews exits 0" "0" "$rev99_rc"
+check "_fetch_reviews_cached 304 with 99 cached reviews keeps 99" "99" "$(jq 'length' "$tmp_cli/rev99.body" 2>/dev/null || echo 0)"
+check "_fetch_reviews_cached 304 with 99 cached reviews skips --paginate --slurp" "0" "$(grep -c -- '--paginate --slurp' "$tmp_cli/rev99.log" || true)"
 
 # 10.2 CLI Smoke Check 1: large >2.5 MB paginated PR + an earlier change headRefName wiring
 mkdir -p "$tmp_cli/bin"
