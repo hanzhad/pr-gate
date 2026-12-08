@@ -345,8 +345,10 @@ _fetch_reviews_cached() {
   if [ "$rc" -ne 0 ]; then
     return "$rc"
   fi
-  # Check if multi-page Link: rel="next" header exists; if so, paginate fully.
-  if grep -qiE '^link:.*rel="next"' "$cache_base.raw" 2>/dev/null; then
+  # Refresh fully if multi-page Link: rel="next" header exists, or if cached count >= 100
+  # (HTTP 304 on page 1 omits Link headers, which would otherwise miss page-2+ reviews/dismissals).
+  if grep -qiE '^link:.*rel="next"' "$cache_base.raw" 2>/dev/null \
+    || jq -e 'type == "array" and length >= 100' "$cache_base.body" >/dev/null 2>&1; then
     local full_rev=""
     full_rev="$(_fetch_reviews_json "$repo" "$pr")"
     printf '%s' "$full_rev" >"$cache_base.body"

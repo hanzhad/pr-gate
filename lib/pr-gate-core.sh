@@ -521,7 +521,18 @@ decide_pr_gate() {
       ((.mergeable // "") | gsub("[\r\n]"; "")),
       ([(.files // [])[]?.path // empty | select(. == ".github/workflows" or startswith(".github/workflows/"))] | length > 0 | tostring),
       ([(.labels // [])[]?.name // empty | select(. == "no-review" or contains("no-review"))] | length > 0 | tostring),
-      ([(.reviews // [])[]?.state // empty | select(. == "CHANGES_REQUESTED")] | length > 0 | tostring),
+      (
+        reduce ((.reviews // []) | to_entries[]) as $item ({};
+          ($item.value) as $r |
+          ($r.state // "") as $st |
+          if ($st == "APPROVED" or $st == "CHANGES_REQUESTED" or $st == "DISMISSED") then
+            ((if ($r.author.login // "") != "" then $r.author.login elif ($r.user.login // "") != "" then $r.user.login else "__anon_\($item.key)" end)) as $who |
+            .[$who] = $st
+          else
+            .
+          end
+        ) | any(.[]; . == "CHANGES_REQUESTED") | tostring
+      ),
       ((.author.login // "") | sub("^app/"; "") | sub("\\[bot\\]$"; "") | . != "" and test($agent_re) | tostring),
       ((.body // "") | contains("<!-- EXECUTORS:START -->") | tostring),
       (
@@ -635,7 +646,11 @@ decide_pr_gate() {
     return 0
   fi
 
-  # 11. Findings / Human CHANGES_REQUESTED
+  # 11. Human CHANGES_REQUESTED / Findings
+  if [ "$changes_requested" = "true" ]; then
+    echo "3|FIX_FINDINGS|0|review findings open on current head"
+    return 0
+  fi
   if [ "$review_state" = "findings" ] && [ "$owner_approved" != "1" ]; then
     local finding_rounds max_rounds
     finding_rounds="$(count_auto_review_finding_rounds "$(printf '%s' "$pr_json" | jq -c '.reviews // []' 2>/dev/null || echo "[]")")"
@@ -645,7 +660,7 @@ decide_pr_gate() {
       return 0
     fi
   fi
-  if [ "$review_state" = "findings" ] || [ "$changes_requested" = "true" ]; then
+  if [ "$review_state" = "findings" ]; then
     echo "3|FIX_FINDINGS|0|review findings open on current head"
     return 0
   fi
