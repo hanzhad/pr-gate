@@ -138,6 +138,12 @@ _fetch_pr_full() {
   printf '%s' "$pr_json"
 }
 
+_fetch_default_branch() {
+  local repo="$1"
+  [ -n "$repo" ] || return 0
+  gh api "repos/$repo" -q '.default_branch // ""' 2>/dev/null || true
+}
+
 _fetch_codeowners_text() {
   local repo="$1" base_ref="$2" codeowners_text="" repo_root=""
   if [ -n "$repo" ] && [ -n "$base_ref" ]; then
@@ -449,6 +455,9 @@ _run_watch_loop() {
   local pr="$1" repo="$2" slug="$3" do_merge="$4" cross_area="$5" base_merge_ok="$6"
   local out_format="$7" fail_fast_ci="$8" fail_fast_grace="$9" wait_all_ci="${10}"
   local review_pickup_timeout="${11}" review_queue_ceiling="${12}" ci_max_wait="${13}"
+  local staging_base="${14:-}"
+  local staging_base_ok=0
+  local default_branch=""
 
   local tmp_watch
   tmp_watch="$(mktemp -d)"
@@ -479,6 +488,16 @@ _run_watch_loop() {
   base_ref="$(printf '%s' "$pr_json" | jq -r '.baseRefName // ""')"
   pr_branch="$(printf '%s' "$pr_json" | jq -r '.headRefName // ""')"
   pr_labels_json="$(printf '%s' "$pr_json" | jq -c '[(.labels // [])[]?.name // empty]' 2>/dev/null || echo '[]')"
+
+  if [ -n "$staging_base" ]; then
+    default_branch="$(_fetch_default_branch "$repo")"
+    local sb_err=""
+    if ! sb_err="$(validate_staging_base "$staging_base" "$base_ref" "$default_branch")"; then
+      echo "$sb_err"
+      return 1
+    fi
+    staging_base_ok=1
+  fi
 
   local codeowners_text=""
   codeowners_text="$(_fetch_codeowners_text "$repo" "$base_ref")"
@@ -519,8 +538,8 @@ _run_watch_loop() {
     ci_state="$(evaluate_ci_state "$runs_json" "$status_json" "$pr_json")"
     review_state="$(evaluate_review_state "$auto_review_installed" "$head_sha" "$reviews_json" "$base_merge_ok")"
     protected_hits="$(touches_protected "$pr_json" "$codeowners_text")"
-    gate_decision="$(decide_pr_gate "$pr_json" "$ci_state" "$review_state" "$cross_area" "$protected_hits")"
-    if [ "$ci_state" = "settled_no_ci" ]; then
+    gate_decision="$(decide_pr_gate "$pr_json" "$ci_state" "$review_state" "$cross_area" "$protected_hits" "$staging_base_ok")"
+    if [ "$ci_state" = "settled_no_ci" ] && [ "$staging_base_ok" != "1" ]; then
       workflows_present="$(_detect_workflows_present "$repo" "$head_sha")"
     fi
   fi
@@ -714,20 +733,25 @@ PY
     if [ "$is_terminal" = "true" ]; then
       local _rc _st allow_admin _rsn
       IFS='|' read -r _rc _st allow_admin _rsn <<<"$gate_line"
-      if [ "$do_merge" = "1" ] && [ "$exit_code" = "0" ] && [ "$allow_admin" = "1" ]; then
+      if [ "$do_merge" = "1" ] && [ "$exit_code" = "0" ]; then
         if ! gh pr merge "$pr" --repo "$repo" --squash --match-head-commit "$head_sha"; then
-          local recheck_json fallback fb_code _fb_st _fb_adm _fb_rsn
-          recheck_json="$(gh pr view "$pr" --repo "$repo" --json mergeable,headRefOid 2>/dev/null || echo "")"
-          fallback="$(evaluate_merge_fallback "$head_sha" "$recheck_json")"
-          IFS='|' read -r fb_code _fb_st _fb_adm _fb_rsn <<<"$fallback"
-          if [ "$fb_code" = "0" ]; then
-            if ! gh pr merge "$pr" --repo "$repo" --squash --match-head-commit "$head_sha" --admin; then
-              gate_line="1|ERROR|0|admin merge failed"
-              exit_code=1
+          if [ "$allow_admin" = "1" ]; then
+            local recheck_json fallback fb_code _fb_st _fb_adm _fb_rsn
+            recheck_json="$(gh pr view "$pr" --repo "$repo" --json mergeable,headRefOid 2>/dev/null || echo "")"
+            fallback="$(evaluate_merge_fallback "$head_sha" "$recheck_json")"
+            IFS='|' read -r fb_code _fb_st _fb_adm _fb_rsn <<<"$fallback"
+            if [ "$fb_code" = "0" ]; then
+              if ! gh pr merge "$pr" --repo "$repo" --squash --match-head-commit "$head_sha" --admin; then
+                gate_line="1|ERROR|0|admin merge failed"
+                exit_code=1
+              fi
+            else
+              gate_line="$fallback"
+              exit_code="$fb_code"
             fi
           else
-            gate_line="$fallback"
-            exit_code="$fb_code"
+            gate_line="1|ERROR|0|merge failed (admin fallback disabled)"
+            exit_code=1
           fi
         fi
       fi
@@ -752,6 +776,16 @@ PY
       local refreshed_pr=""
       if refreshed_pr="$(_fetch_pr_full "$repo" "$pr")"; then
         refreshed_pr="$(_enrich_hotfix_debt_state "$repo" "$refreshed_pr")"
+        local new_base=""
+        new_base="$(printf '%s' "$refreshed_pr" | jq -r '.baseRefName // ""')"
+        if [ -n "$staging_base" ]; then
+          local sb_err=""
+          if ! sb_err="$(validate_staging_base "$staging_base" "$new_base" "$default_branch")"; then
+            echo "$sb_err"
+            return 1
+          fi
+        fi
+        base_ref="$new_base"
         local new_sha=""
         new_sha="$(printf '%s' "$refreshed_pr" | jq -r '.headRefOid // ""')"
         if [ -n "$new_sha" ] && [ "$new_sha" != "$head_sha" ]; then
@@ -790,7 +824,7 @@ PY
       ci_state="$(evaluate_ci_state "$runs_json" "$status_json" "$merged_pr")"
       review_state="$(evaluate_review_state "$auto_review_installed" "$head_sha" "$reviews_json" "$base_merge_ok")"
       protected_hits="$(touches_protected "$merged_pr" "$codeowners_text")"
-      gate_decision="$(decide_pr_gate "$merged_pr" "$ci_state" "$review_state" "$cross_area" "$protected_hits")"
+      gate_decision="$(decide_pr_gate "$merged_pr" "$ci_state" "$review_state" "$cross_area" "$protected_hits" "$staging_base_ok")"
     fi
   done
 }
@@ -805,6 +839,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   do_merge=0
   cross_area=0
   base_merge_ok=0
+  staging_base=""
   do_watch=0
   out_format="text"
   fail_fast_ci=0
@@ -842,6 +877,22 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
         ;;
       --base-merge-ok)
         base_merge_ok=1
+        shift
+        ;;
+      --staging-base)
+        if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+          echo "1|ERROR|0|--staging-base requires a non-empty branch name"
+          exit 1
+        fi
+        staging_base="$2"
+        shift 2
+        ;;
+      --staging-base=*)
+        staging_base="${1#--staging-base=}"
+        if [ -z "$staging_base" ]; then
+          echo "1|ERROR|0|--staging-base requires a non-empty branch name"
+          exit 1
+        fi
         shift
         ;;
       --watch)
@@ -890,6 +941,7 @@ Options:
   --merge                         Squash-merge with --match-head-commit when gate returns 0|OK
   --cross-area                    Require maintainer diff review (4|NEEDS_META) on cross-area PRs
   --base-merge-ok                 Allow merge commits onto the base branch
+  --staging-base BRANCH           Allow unapproved integration-branch PRs (rejects protected bases)
   --watch                         Poll CI and review status until a terminal state
   --format text|ndjson            Watch output format (default: text)
   --fail-fast-ci[=SEC]            Stop watching early after CI failure grace period (default: 20s)
@@ -964,7 +1016,7 @@ HELP
   if [ "$do_watch" = "1" ]; then
     _run_watch_loop "$pr" "$repo" "$slug" "$do_merge" "$cross_area" "$base_merge_ok" \
       "$out_format" "$fail_fast_ci" "$fail_fast_grace" "$wait_all_ci" \
-      "$review_pickup_timeout" "$review_queue_ceiling" "$ci_max_wait"
+      "$review_pickup_timeout" "$review_queue_ceiling" "$ci_max_wait" "$staging_base"
     exit $?
   fi
 
@@ -978,6 +1030,16 @@ HELP
 
   head_sha="$(printf '%s' "$pr_json" | jq -r '.headRefOid // ""')"
   base_ref="$(printf '%s' "$pr_json" | jq -r '.baseRefName // ""')"
+
+  staging_base_ok=0
+  if [ -n "$staging_base" ]; then
+    default_branch="$(_fetch_default_branch "$repo")"
+    if ! sb_err="$(validate_staging_base "$staging_base" "$base_ref" "$default_branch")"; then
+      echo "$sb_err"
+      exit 1
+    fi
+    staging_base_ok=1
+  fi
 
   runs_json="$(gh api "repos/$repo/actions/runs?head_sha=$head_sha" 2>/dev/null || echo "")"
   status_json="$(gh api "repos/$repo/commits/$head_sha/status" 2>/dev/null || echo "")"
@@ -1000,23 +1062,28 @@ HELP
   protected_hits="$(touches_protected "$pr_json" "$codeowners_text")"
   pr_json="$(_enrich_hotfix_debt_state "$repo" "$pr_json")"
 
-  decision="$(decide_pr_gate "$pr_json" "$ci_state" "$review_state" "$cross_area" "$protected_hits")"
+  decision="$(decide_pr_gate "$pr_json" "$ci_state" "$review_state" "$cross_area" "$protected_hits" "$staging_base_ok")"
 
   IFS='|' read -r exit_code status allow_admin _reason <<<"$decision"
 
-  if [ "$do_merge" = "1" ] && [ "$exit_code" = "0" ] && [ "$allow_admin" = "1" ]; then
+  if [ "$do_merge" = "1" ] && [ "$exit_code" = "0" ]; then
     if ! gh pr merge "$pr" --repo "$repo" --squash --match-head-commit "$head_sha"; then
-      recheck_json="$(gh pr view "$pr" --repo "$repo" --json mergeable,headRefOid 2>/dev/null || echo "")"
-      fallback="$(evaluate_merge_fallback "$head_sha" "$recheck_json")"
-      IFS='|' read -r fb_code _fb_status _fb_admin _fb_reason <<<"$fallback"
-      if [ "$fb_code" = "0" ]; then
-        if ! gh pr merge "$pr" --repo "$repo" --squash --match-head-commit "$head_sha" --admin; then
-          decision="1|ERROR|0|admin merge failed"
-          exit_code=1
+      if [ "$allow_admin" = "1" ]; then
+        recheck_json="$(gh pr view "$pr" --repo "$repo" --json mergeable,headRefOid 2>/dev/null || echo "")"
+        fallback="$(evaluate_merge_fallback "$head_sha" "$recheck_json")"
+        IFS='|' read -r fb_code _fb_status _fb_admin _fb_reason <<<"$fallback"
+        if [ "$fb_code" = "0" ]; then
+          if ! gh pr merge "$pr" --repo "$repo" --squash --match-head-commit "$head_sha" --admin; then
+            decision="1|ERROR|0|admin merge failed"
+            exit_code=1
+          fi
+        else
+          decision="$fallback"
+          exit_code="$fb_code"
         fi
       else
-        decision="$fallback"
-        exit_code="$fb_code"
+        decision="1|ERROR|0|merge failed (admin fallback disabled)"
+        exit_code=1
       fi
     fi
   fi
