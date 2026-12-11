@@ -2532,5 +2532,13 @@ cli_status_calls="$(grep -c 'auto-review status --json' "$tmp_ar_ci/docker.log" 
 check "an earlier change auto-review status --json called once on entering review phase" "1" "$cli_status_calls"
 
 
+# BusyBox / strict POSIX awk compatibility: CODEOWNERS patterns with regex metacharacters
+metachar_co=$'/docs/v1.0+a(b)[c]{d}|e^f$g.txt @owner\n'
+metachar_files=$'docs/v1.0+a(b)[c]{d}|e^f$g.txt\ndocs/v1X0+a(b)[c]{d}|e^f$g.txt\ndocs/other.txt\n'
+metachar_actual="$(run_touches_protected "$metachar_files" "$metachar_co")"
+check "touches_protected escapes regex metacharacters without bracket-class error" \
+  'docs/v1.0+a(b)[c]{d}|e^f$g.txt' \
+  "$metachar_actual"
+
 printf '\nSummary: %d passed, %d failed\n' "$pass_count" "$fail_count"
 exit "$fail"
