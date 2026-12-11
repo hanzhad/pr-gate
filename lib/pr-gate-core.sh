@@ -396,7 +396,7 @@ touches_protected() {
         }
         if (c == "*") { out = out "[^/]*"; i++; continue }
         if (c == "?") { out = out "[^/]"; i++; continue }
-        if (c ~ /[.+^$()\[\]{}|\\]/) { out = out "\\" c; i++; continue }
+        if (index(".+^$()[]{}|\\", c) > 0) { out = out "\\" c; i++; continue }
         out = out c
         i++
       }
